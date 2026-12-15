@@ -190,6 +190,7 @@ type telemetryService struct {
 }
 
 func NewTelemetryService(notifier webhook.QueuedNotifier, analytics AnalyticsService) TelemetryService {
+	analytics = wrapCortexQuality(analytics) // cortex: connection quality to Redis
 	t := &telemetryService{
 		AnalyticsService: analytics,
 		notifier:         notifier,

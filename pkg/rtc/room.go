@@ -841,6 +841,7 @@ func (r *Room) Close(reason types.RoomCloseReason) {
 		_ = p.Close(true, participantCloseReason, false)
 	}
 
+	cortexQualityRoomClosed(r) // cortex: connection quality to Redis
 	r.protoProxy.Stop()
 
 	if r.onClose != nil {
@@ -1811,6 +1812,7 @@ func (r *Room) connectionQualityWorker() {
 			}
 		}
 
+		cortexQualityTick(r, participants, nowConnectionInfos) // cortex: connection quality to Redis
 		// send an update if there is a change
 		//   - new participant
 		//   - quality change
