@@ -133,6 +133,7 @@ func (m *APIKeyAuthMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request,
 		}))
 	}
 
+	next = wrapSingleUseJoin(next, authToken) // cortex: single-use join tokens
 	next.ServeHTTP(w, r)
 }
 

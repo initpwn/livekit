@@ -1220,6 +1220,7 @@ func (r *RoomManager) refreshToken(participant types.LocalParticipant) error {
 		SetRoomConfig(grants.GetRoomConfiguration()).
 		SetRoomPreset(grants.RoomPreset)
 	jwt, err := token.ToJWT()
+	err = registerSingleUseRefresh(jwt, err, grants, validFor) // cortex: single-use join tokens
 	if err == nil {
 		err = participant.SendRefreshToken(jwt)
 	}
