@@ -15,9 +15,23 @@
 //	ZADD cortex:vc:media:nodes <unix seconds> <node_id>
 //	PUBLISH cortex:vc:media <node_id>
 //
+// LiveKit makes a new random node id at every start, so the report also carries a stable "name"
+// (LIVEKIT_CORTEX_NODE_NAME, else the host name): admin-srv keeps only the newest report per name.
+// On a clean shutdown (SIGINT or SIGTERM, which LiveKit's own main also handles: Go delivers a
+// signal to every channel registered for it) the publisher stops and removes itself:
+//
+//	DEL cortex:vc:media:<node_id>
+//	ZREM cortex:vc:media:nodes <node_id>
+//	PUBLISH cortex:vc:media <node_id>
+//
+// That happens when the signal arrives, so at the start of LiveKit's drain (it waits for the
+// participants to leave), not at its end. No hook sees the end of a shutdown without another
+// anchor; a node killed outright still ages out, and admin-srv's dedupe by name hides it as soon
+// as the restarted node reports.
+//
 // The JSON (read by admin-srv, see docs/admin-vc-api-contract.md "Media server health"):
 //
-//	{"node_id":"...","at":"<RFC 3339>","window_seconds":300,
+//	{"node_id":"...","name":"media-1","at":"<RFC 3339>","window_seconds":300,
 //	 "histograms":{"rtt_ms":{"bounds":[50,100,...],"counts":[n0,n1,...,n_inf],"sum":0,"count":0},
 //	               "jitter_us":{...},"packet_loss_pct":{...},"forward_latency_ns":{...},
 //	               "quality_score":{...}},
@@ -48,9 +62,11 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	promclient "github.com/prometheus/client_golang/prometheus"
@@ -61,7 +77,8 @@ import (
 )
 
 const (
-	cortexMediaEnv = "LIVEKIT_CORTEX_MEDIA_HEALTH"
+	cortexMediaEnv     = "LIVEKIT_CORTEX_MEDIA_HEALTH"
+	cortexMediaNameEnv = "LIVEKIT_CORTEX_NODE_NAME"
 
 	cortexMediaKeyPrefix = "cortex:vc:media:"
 	cortexMediaNodesKey  = "cortex:vc:media:nodes"
@@ -110,6 +127,7 @@ type cortexMediaHistogramJSON struct {
 
 type cortexMediaReport struct {
 	NodeID        string                              `json:"node_id"`
+	Name          string                              `json:"name"`
 	At            string                              `json:"at"`
 	WindowSeconds int                                 `json:"window_seconds"`
 	Histograms    map[string]cortexMediaHistogramJSON `json:"histograms"`
@@ -120,12 +138,19 @@ type cortexMediaReport struct {
 // cortexMediaStore is the Redis access the publisher needs; tests replace it.
 type cortexMediaStore interface {
 	publish(ctx context.Context, nodeID string, at time.Time, payload []byte) error
+	remove(ctx context.Context, nodeID string) error
 }
 
 type cortexMediaPublisher struct {
 	gatherer promclient.Gatherer
 	store    cortexMediaStore
 	now      func() time.Time
+	name     string // the node's stable name (LIVEKIT_CORTEX_NODE_NAME, else the host name)
+
+	// mu orders tick and shutdown: after shutdown no tick writes again.
+	mu      sync.Mutex
+	stopped bool
+	lastID  string // the node id last published, removed on shutdown
 
 	// Only the publisher's goroutine (or a test) touches these.
 	snaps      []cortexMediaSnapshot
@@ -178,20 +203,69 @@ func cortexMediaFromEnv(getenv func(string) string, q *cortexQualitySink) *corte
 	if !ok || r == nil || r.rc == nil {
 		return nil
 	}
-	return newCortexMediaPublisher(promclient.DefaultGatherer, &redisCortexMedia{rc: r.rc})
+	p := newCortexMediaPublisher(promclient.DefaultGatherer, &redisCortexMedia{rc: r.rc})
+	p.name = cortexMediaName(getenv, os.Hostname)
+	return p
+}
+
+// cortexMediaName is LIVEKIT_CORTEX_NODE_NAME, else the host name ("" when neither is known:
+// admin-srv then uses the node id).
+func cortexMediaName(getenv func(string) string, hostname func() (string, error)) string {
+	if n := strings.TrimSpace(getenv(cortexMediaNameEnv)); n != "" {
+		return n
+	}
+	if h, err := hostname(); err == nil {
+		return strings.TrimSpace(h)
+	}
+	return ""
 }
 
 func newCortexMediaPublisher(g promclient.Gatherer, store cortexMediaStore) *cortexMediaPublisher {
 	return &cortexMediaPublisher{gatherer: g, store: store, now: time.Now}
 }
 
+// cortexMediaSignals is where the publisher learns of a clean shutdown; tests replace it.
+var cortexMediaSignals = func() (<-chan os.Signal, func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	return ch, func() { signal.Stop(ch) }
+}
+
 func (p *cortexMediaPublisher) run() {
+	sig, stopSignals := cortexMediaSignals()
+	defer stopSignals()
 	t := time.NewTicker(cortexMediaEvery)
 	defer t.Stop()
 	for {
 		p.tick()
-		<-t.C
+		select {
+		case <-t.C:
+		case <-sig:
+			p.shutdown()
+			return
+		}
 	}
+}
+
+// shutdown stops publishing and removes the node's report and its entry in the node set, so
+// admin-srv does not list it as down for the next 10 minutes.
+func (p *cortexMediaPublisher) shutdown() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
+	p.stopped = true
+	if p.lastID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cortexMediaTimeout)
+	defer cancel()
+	if err := p.store.remove(ctx, p.lastID); err != nil {
+		logger.Warnw("cortex media health: remove on shutdown failed", err)
+		return
+	}
+	logger.Infow("cortex media health: removed on shutdown", "node_id", p.lastID)
 }
 
 // tick gathers, builds the report and writes it. Never panics out: health is observability only.
@@ -201,6 +275,11 @@ func (p *cortexMediaPublisher) tick() {
 			logger.Errorw("cortex media health: tick failed", nil, "panic", r)
 		}
 	}()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
 	now := p.now()
 	rep, ok := p.collect(now)
 	if !ok {
@@ -213,6 +292,7 @@ func (p *cortexMediaPublisher) tick() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cortexMediaTimeout)
 	defer cancel()
+	p.lastID = rep.NodeID
 	if err := p.store.publish(ctx, rep.NodeID, now, payload); err != nil {
 		if now.Sub(p.lastFailed) >= cortexMediaLogEvery {
 			logger.Warnw("cortex media health: redis write failed", err)
@@ -275,6 +355,7 @@ func (p *cortexMediaPublisher) collect(now time.Time) (cortexMediaReport, bool) 
 
 	rep := cortexMediaReport{
 		NodeID:        nodeID,
+		Name:          p.name,
 		At:            now.UTC().Format(time.RFC3339),
 		WindowSeconds: int(math.Round(now.Sub(base.at).Seconds())),
 		Histograms:    map[string]cortexMediaHistogramJSON{},
@@ -394,6 +475,16 @@ func (r *redisCortexMedia) publish(ctx context.Context, nodeID string, at time.T
 	_, err := r.rc.Pipelined(ctx, func(p redis.Pipeliner) error {
 		p.Set(ctx, cortexMediaKeyPrefix+nodeID, payload, cortexMediaTTL)
 		p.ZAdd(ctx, cortexMediaNodesKey, redis.Z{Score: float64(at.Unix()), Member: nodeID})
+		p.Publish(ctx, cortexMediaChannel, nodeID)
+		return nil
+	})
+	return err
+}
+
+func (r *redisCortexMedia) remove(ctx context.Context, nodeID string) error {
+	_, err := r.rc.Pipelined(ctx, func(p redis.Pipeliner) error {
+		p.Del(ctx, cortexMediaKeyPrefix+nodeID)
+		p.ZRem(ctx, cortexMediaNodesKey, nodeID)
 		p.Publish(ctx, cortexMediaChannel, nodeID)
 		return nil
 	})

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -46,7 +47,13 @@ func fakeGaugeFamily(name, nodeID string, values ...float64) *dto.MetricFamily {
 
 type fakeMediaStore struct {
 	writes   []cortexMediaReport
+	removed  []string
 	deadline time.Duration
+}
+
+func (f *fakeMediaStore) remove(_ context.Context, nodeID string) error {
+	f.removed = append(f.removed, nodeID)
+	return nil
 }
 
 func (f *fakeMediaStore) publish(ctx context.Context, nodeID string, _ time.Time, payload []byte) error {
@@ -216,7 +223,7 @@ func TestCortexMediaReadsARealHistogram(t *testing.T) {
 
 func TestCortexMediaJSONShape(t *testing.T) {
 	r := cortexMediaReport{
-		NodeID: "ND_1", At: "2026-12-15T10:00:00Z", WindowSeconds: 300,
+		NodeID: "ND_1", Name: "media-1", At: "2026-12-15T10:00:00Z", WindowSeconds: 300,
 		Histograms: map[string]cortexMediaHistogramJSON{
 			"rtt_ms": {Bounds: []float64{50, 100}, Counts: []uint64{3, 1, 0}, Sum: 160.5, Count: 4},
 		},
@@ -226,7 +233,7 @@ func TestCortexMediaJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"node_id":"ND_1","at":"2026-12-15T10:00:00Z","window_seconds":300,` +
+	want := `{"node_id":"ND_1","name":"media-1","at":"2026-12-15T10:00:00Z","window_seconds":300,` +
 		`"histograms":{"rtt_ms":{"bounds":[50,100],"counts":[3,1,0],"sum":160.5,"count":4}},"rooms":2,"participants":5}`
 	if string(b) != want {
 		t.Fatalf("got  %s\nwant %s", b, want)
@@ -308,5 +315,82 @@ func TestCortexMediaIsOffWithoutQualityOrWhenTurnedOff(t *testing.T) {
 	// A sink without a real Redis store (tests) has no client to share.
 	if p := cortexMediaFromEnv(env(nil), newCortexQualitySink([]string{"vc_"}, nil)); p != nil {
 		t.Fatal("on without a Redis client")
+	}
+}
+
+func TestCortexMediaReportsItsName(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	host := func() (string, error) { return "lk-host", nil }
+	noHost := func() (string, error) { return "", fmt.Errorf("no host name") }
+	if n := cortexMediaName(env(map[string]string{cortexMediaNameEnv: " media-1 "}), host); n != "media-1" {
+		t.Fatalf("from the environment: %q", n)
+	}
+	if n := cortexMediaName(env(nil), host); n != "lk-host" {
+		t.Fatalf("host name: %q", n)
+	}
+	if n := cortexMediaName(env(nil), noHost); n != "" {
+		t.Fatalf("neither: %q", n)
+	}
+	h := newMediaHarness()
+	h.p.name = "media-1"
+	h.p.tick()
+	if r := h.store.writes[0]; r.Name != "media-1" || r.NodeID != "ND_1" {
+		t.Fatalf("report %+v", r)
+	}
+}
+
+// A clean shutdown removes the node's report and node set entry once, and nothing is written
+// after it.
+func TestCortexMediaShutdownRemovesTheNode(t *testing.T) {
+	h := newMediaHarness()
+	h.p.shutdown() // nothing published yet: nothing to remove
+	if len(h.store.removed) != 0 {
+		t.Fatalf("removed before publishing: %v", h.store.removed)
+	}
+	h = newMediaHarness()
+	h.p.tick()
+	h.p.shutdown()
+	h.p.shutdown()
+	h.p.tick()
+	if len(h.store.writes) != 1 || !slices.Equal(h.store.removed, []string{"ND_1"}) {
+		t.Fatalf("writes %d, removed %v", len(h.store.writes), h.store.removed)
+	}
+}
+
+// run publishes until the shutdown signal, then removes the node and returns.
+func TestCortexMediaRunStopsOnASignal(t *testing.T) {
+	sig := make(chan os.Signal, 1)
+	stopped := false
+	old := cortexMediaSignals
+	cortexMediaSignals = func() (<-chan os.Signal, func()) { return sig, func() { stopped = true } }
+	t.Cleanup(func() { cortexMediaSignals = old })
+	h := newMediaHarness()
+	done := make(chan struct{})
+	go func() {
+		h.p.run()
+		close(done)
+	}()
+	sig <- os.Interrupt
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not return on the signal")
+	}
+	if !stopped || len(h.store.writes) != 1 || !slices.Equal(h.store.removed, []string{"ND_1"}) {
+		t.Fatalf("stopped %v, writes %d, removed %v", stopped, len(h.store.writes), h.store.removed)
+	}
+}
+
+func TestCortexMediaRedisRemove(t *testing.T) {
+	rc := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}) // never dialled: the hook answers
+	t.Cleanup(func() { _ = rc.Close() })
+	rec := &recordPipeline{}
+	rc.AddHook(rec)
+	if err := (&redisCortexMedia{rc: rc}).remove(context.Background(), "ND_1"); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprint([][]any{{"del", "cortex:vc:media:ND_1"}, {"zrem", "cortex:vc:media:nodes", "ND_1"}, {"publish", "cortex:vc:media", "ND_1"}})
+	if got := fmt.Sprint(rec.cmds); got != want {
+		t.Fatalf("commands %s, want %s", got, want)
 	}
 }
