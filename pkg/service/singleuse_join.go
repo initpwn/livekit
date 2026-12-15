@@ -1,12 +1,16 @@
 // Cortex patch: single-use join tokens.
 //
 // This file is copied into pkg/service by deploy/livekit/single-use/apply.sh in the Cortex repo.
-// Upstream files only get two one-line hooks:
+// Upstream files only get one-line hooks:
 //
 //	pkg/service/auth.go         APIKeyAuthMiddleware.ServeHTTP, before next.ServeHTTP(w, r):
 //	                            next = wrapSingleUseJoin(next, authToken)
 //	pkg/service/roommanager.go  RoomManager.refreshToken, after jwt, err := token.ToJWT():
 //	                            err = registerSingleUseRefresh(jwt, err, grants, validFor)
+//	pkg/service/wire_gen.go     createStore, first line (and the same in wire.go, so that
+//	                            go generate keeps it): singleUseUseLiveKitRedis(rc)
+//	                            rc is LiveKit's own Redis client (the redis: section of its
+//	                            config), nil when LiveKit has none.
 //
 // For rooms whose name starts with one of LIVEKIT_SINGLE_USE_ROOM_PREFIXES, a join (a new
 // /rtc or /rtc/v1 WebSocket that is not a reconnect, or a WHIP create) is let through only if
@@ -25,7 +29,10 @@
 //
 //	LIVEKIT_SINGLE_USE_ROOM_PREFIXES   comma separated, e.g. "vc_". Empty: feature off.
 //	LIVEKIT_SINGLE_USE_REDIS_URL       redis://[user:pass@]host:port/db (the Redis Cortex writes to).
-//	                                   Required when prefixes are set.
+//	                                   Unset: LiveKit's own Redis client is used (its config's
+//	                                   redis: section, which must then be the Redis Cortex
+//	                                   writes to). Unset with no LiveKit Redis either: LiveKit
+//	                                   refuses to start. Set but invalid: refuses to start.
 //	LIVEKIT_SINGLE_USE_KEY_PREFIX      default "livekit:join_token:".
 //	LIVEKIT_SINGLE_USE_ROOM_SET_PREFIX default "livekit:join_token_room:". Each registered
 //	                                   refresh-token key is also added to the set
@@ -43,6 +50,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -70,7 +79,7 @@ const (
 var (
 	errJoinTokenUsed          = errors.New("join token already used or cancelled")
 	errSingleUseUnavailable   = errors.New("cannot check join token")
-	errSingleUseNotConfigured = fmt.Errorf("%s is set but %s is empty", singleUsePrefixesEnv, singleUseRedisURLEnv)
+	errSingleUseNotConfigured = fmt.Errorf("%s is set but %s is empty and LiveKit has no redis configured", singleUsePrefixesEnv, singleUseRedisURLEnv)
 )
 
 // singleUseStore is the Redis access the guard needs; tests replace it.
@@ -87,11 +96,14 @@ type singleUseGuard struct {
 	prefixes      []string
 	keyPrefix     string
 	roomSetPrefix string
-	store         singleUseStore
+	store         singleUseStore // nil: waiting for LiveKit's Redis client; joins are refused
 }
 
-// singleUse is nil when the feature is off.
-var singleUse *singleUseGuard
+var (
+	// singleUse is nil when the feature is off.
+	singleUse      atomic.Pointer[singleUseGuard]
+	singleUseSetup sync.Mutex
+)
 
 func init() {
 	g, err := singleUseGuardFromEnv(os.Getenv)
@@ -99,10 +111,40 @@ func init() {
 		// Refuse to start rather than run without the check the operator asked for.
 		panic("single-use join tokens: " + err.Error())
 	}
-	singleUse = g
-	if g != nil {
-		logger.Infow("single-use join tokens enabled", "roomPrefixes", g.prefixes, "keyPrefix", g.keyPrefix)
+	if g == nil {
+		return
 	}
+	singleUse.Store(g)
+	if g.store != nil {
+		logger.Infow("single-use join tokens enabled", "roomPrefixes", g.prefixes, "keyPrefix", g.keyPrefix, "redis", "env")
+	}
+}
+
+// singleUseUseLiveKitRedis is the hook in createStore: rc is LiveKit's own Redis client, nil
+// when LiveKit has none. It is used when LIVEKIT_SINGLE_USE_REDIS_URL is unset; the env URL wins
+// when it is set. LiveKit's client is never closed here.
+func singleUseUseLiveKitRedis(rc redis.UniversalClient) {
+	if err := singleUseAdoptLiveKitRedis(rc); err != nil {
+		// Refuse to start rather than run without the check the operator asked for.
+		panic("single-use join tokens: " + err.Error())
+	}
+}
+
+func singleUseAdoptLiveKitRedis(rc redis.UniversalClient) error {
+	singleUseSetup.Lock()
+	defer singleUseSetup.Unlock()
+	g := singleUse.Load()
+	if g == nil || g.store != nil {
+		return nil // off, or the env URL (or an earlier call) already gave it a store
+	}
+	if rc == nil {
+		return errSingleUseNotConfigured
+	}
+	ready := *g
+	ready.store = &redisSingleUseStore{rc: rc}
+	singleUse.Store(&ready)
+	logger.Infow("single-use join tokens enabled", "roomPrefixes", ready.prefixes, "keyPrefix", ready.keyPrefix, "redis", "livekit config")
+	return nil
 }
 
 func singleUseGuardFromEnv(getenv func(string) string) (*singleUseGuard, error) {
@@ -115,20 +157,21 @@ func singleUseGuardFromEnv(getenv func(string) string) (*singleUseGuard, error) 
 	if len(prefixes) == 0 {
 		return nil, nil
 	}
+	g := &singleUseGuard{
+		prefixes:      prefixes,
+		keyPrefix:     envOr(getenv, singleUseKeyPrefixEnv, defaultSingleUseKeyPrefix),
+		roomSetPrefix: envOr(getenv, singleUseRoomSetPrefixEnv, defaultSingleUseRoomSetPrefix),
+	}
 	url := strings.TrimSpace(getenv(singleUseRedisURLEnv))
 	if url == "" {
-		return nil, errSingleUseNotConfigured
+		return g, nil // store from LiveKit's own Redis: singleUseUseLiveKitRedis
 	}
 	opts, err := redis.ParseURL(url)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", singleUseRedisURLEnv, err)
 	}
-	return &singleUseGuard{
-		prefixes:      prefixes,
-		keyPrefix:     envOr(getenv, singleUseKeyPrefixEnv, defaultSingleUseKeyPrefix),
-		roomSetPrefix: envOr(getenv, singleUseRoomSetPrefixEnv, defaultSingleUseRoomSetPrefix),
-		store:         &redisSingleUseStore{rc: redis.NewClient(opts)},
-	}, nil
+	g.store = &redisSingleUseStore{rc: redis.NewClient(opts)}
+	return g, nil
 }
 
 func envOr(getenv func(string) string, name, def string) string {
@@ -141,7 +184,7 @@ func envOr(getenv func(string) string, name, def string) string {
 // wrapSingleUseJoin is the hook in APIKeyAuthMiddleware.ServeHTTP. It returns next unchanged
 // when the feature is off or the request carries no token.
 func wrapSingleUseJoin(next http.HandlerFunc, token string) http.HandlerFunc {
-	g := singleUse
+	g := singleUse.Load()
 	if g == nil || token == "" {
 		return next
 	}
@@ -152,7 +195,7 @@ func wrapSingleUseJoin(next http.HandlerFunc, token string) http.HandlerFunc {
 // minted for a connected participant. On failure it returns an error so the unregistered token is
 // not sent; the client keeps its previous, still registered one.
 func registerSingleUseRefresh(jwt string, err error, grants *auth.ClaimGrants, ttl time.Duration) error {
-	g := singleUse
+	g := singleUse.Load()
 	if err != nil || g == nil || grants == nil || grants.Video == nil {
 		return err
 	}
@@ -162,6 +205,9 @@ func registerSingleUseRefresh(jwt string, err error, grants *auth.ClaimGrants, t
 func (g *singleUseGuard) register(jwt, identity, room string, ttl time.Duration) error {
 	if !g.matches(room) {
 		return nil
+	}
+	if g.store == nil {
+		return fmt.Errorf("register refreshed join token: %w", errSingleUseUnavailable)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), singleUseRedisTimeout)
 	defer cancel()
@@ -179,6 +225,10 @@ func (g *singleUseGuard) serve(w http.ResponseWriter, r *http.Request, token str
 		return
 	}
 
+	if g.store == nil {
+		HandleError(w, r, http.StatusServiceUnavailable, errSingleUseUnavailable, "error", "no Redis client yet")
+		return
+	}
 	key := g.keyPrefix + tokenSignature(token)
 	ctx, cancel := context.WithTimeout(r.Context(), singleUseRedisTimeout)
 	value, found, err := g.store.consume(ctx, key)

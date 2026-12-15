@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/auth"
@@ -77,14 +78,20 @@ const testJoinToken = "header.claims.SIG123"
 
 func withGuard(t *testing.T, store *fakeSingleUseStore) {
 	t.Helper()
-	prev := singleUse
-	singleUse = &singleUseGuard{
+	keepSingleUse(t)
+	singleUse.Store(&singleUseGuard{
 		prefixes:      []string{"vc_"},
 		keyPrefix:     defaultSingleUseKeyPrefix,
 		roomSetPrefix: defaultSingleUseRoomSetPrefix,
 		store:         store,
-	}
-	t.Cleanup(func() { singleUse = prev })
+	})
+}
+
+// keepSingleUse puts the guard back as it was when the test ends.
+func keepSingleUse(t *testing.T) {
+	t.Helper()
+	prev := singleUse.Load()
+	t.Cleanup(func() { singleUse.Store(prev) })
 }
 
 func joinGrants(room, identity string) *auth.ClaimGrants {
@@ -269,9 +276,8 @@ func TestSingleUseStoreDownFailsClosed(t *testing.T) {
 }
 
 func TestSingleUseOffLeavesHandlerUnchanged(t *testing.T) {
-	prev := singleUse
-	singleUse = nil
-	t.Cleanup(func() { singleUse = prev })
+	keepSingleUse(t)
+	singleUse.Store(nil)
 	if code, reached := run(joinRequest("GET", "/rtc", joinGrants("vc_m1", "u:alice"), true), http.StatusOK); !reached || code != http.StatusOK {
 		t.Fatalf("code %d reached %v", code, reached)
 	}
@@ -311,8 +317,12 @@ func TestSingleUseGuardFromEnv(t *testing.T) {
 	if g, err := singleUseGuardFromEnv(env(nil)); g != nil || err != nil {
 		t.Fatalf("off: %v %v", g, err)
 	}
-	if _, err := singleUseGuardFromEnv(env(map[string]string{singleUsePrefixesEnv: "vc_"})); !errors.Is(err, errSingleUseNotConfigured) {
-		t.Fatalf("missing url: %v", err)
+	// No URL: a guard waiting for LiveKit's Redis client (see TestSingleUseLiveKitRedis).
+	if g, err := singleUseGuardFromEnv(env(map[string]string{singleUsePrefixesEnv: "vc_"})); err != nil || g == nil || g.store != nil {
+		t.Fatalf("missing url: %+v %v", g, err)
+	}
+	if _, err := singleUseGuardFromEnv(env(map[string]string{singleUsePrefixesEnv: "vc_", singleUseRedisURLEnv: "http://nope"})); err == nil {
+		t.Fatal("a bad URL is an error")
 	}
 	g, err := singleUseGuardFromEnv(env(map[string]string{
 		singleUsePrefixesEnv: " vc_ , meet_ ,",
@@ -343,4 +353,87 @@ func wrappedJoin(t *testing.T, reconnect, compress bool) string {
 		t.Fatal(err)
 	}
 	return base64.URLEncoding.EncodeToString(raw)
+}
+
+// No client is ever connected in these tests: go-redis connects on the first command only.
+func testRedisClient() redis.UniversalClient {
+	return redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+}
+
+func storeClient(t *testing.T) redis.UniversalClient {
+	t.Helper()
+	g := singleUse.Load()
+	if g == nil || g.store == nil {
+		t.Fatalf("no store: %+v", g)
+	}
+	return g.store.(*redisSingleUseStore).rc
+}
+
+func TestSingleUseLiveKitRedis(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	setup := func(t *testing.T, m map[string]string) {
+		t.Helper()
+		keepSingleUse(t)
+		g, err := singleUseGuardFromEnv(env(m))
+		if err != nil {
+			t.Fatal(err)
+		}
+		singleUse.Store(g)
+	}
+
+	t.Run("env URL wins", func(t *testing.T) {
+		setup(t, map[string]string{singleUsePrefixesEnv: "vc_", singleUseRedisURLEnv: "redis://127.0.0.1:1/0"})
+		fromEnv := storeClient(t)
+		if err := singleUseAdoptLiveKitRedis(testRedisClient()); err != nil {
+			t.Fatal(err)
+		}
+		if storeClient(t) != fromEnv {
+			t.Fatal("LiveKit's client replaced the env one")
+		}
+	})
+
+	t.Run("env unset: LiveKit's client", func(t *testing.T) {
+		setup(t, map[string]string{singleUsePrefixesEnv: "vc_"})
+		// Before the client is known, a matching first join is refused, never let through.
+		if code, reached := run(joinRequest("GET", "/rtc", joinGrants("vc_m1", "u:alice"), true), http.StatusOK); reached || code != http.StatusServiceUnavailable {
+			t.Fatalf("pending: code %d reached %v", code, reached)
+		}
+		if err := registerSingleUseRefresh("a.b.C", nil, joinGrants("vc_m1", "u:alice"), time.Minute); !errors.Is(err, errSingleUseUnavailable) {
+			t.Fatalf("pending refresh: %v", err)
+		}
+		rc := testRedisClient()
+		if err := singleUseAdoptLiveKitRedis(rc); err != nil {
+			t.Fatal(err)
+		}
+		if storeClient(t) != rc || singleUse.Load().prefixes[0] != "vc_" {
+			t.Fatal("LiveKit's client not used")
+		}
+		// A later call (another client) changes nothing.
+		if err := singleUseAdoptLiveKitRedis(testRedisClient()); err != nil || storeClient(t) != rc {
+			t.Fatalf("second call: %v", err)
+		}
+	})
+
+	t.Run("env unset, no LiveKit Redis: refuses to start", func(t *testing.T) {
+		setup(t, map[string]string{singleUsePrefixesEnv: "vc_"})
+		if err := singleUseAdoptLiveKitRedis(nil); !errors.Is(err, errSingleUseNotConfigured) {
+			t.Fatalf("got %v", err)
+		}
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the hook must panic")
+			}
+		}()
+		singleUseUseLiveKitRedis(nil)
+	})
+
+	t.Run("feature off: nothing either way", func(t *testing.T) {
+		setup(t, nil)
+		if err := singleUseAdoptLiveKitRedis(nil); err != nil || singleUse.Load() != nil {
+			t.Fatalf("nil client: %v", err)
+		}
+		if err := singleUseAdoptLiveKitRedis(testRedisClient()); err != nil || singleUse.Load() != nil {
+			t.Fatalf("client: %v", err)
+		}
+	})
 }

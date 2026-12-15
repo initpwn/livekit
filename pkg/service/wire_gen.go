@@ -257,6 +257,7 @@ func createRedisClient(conf *config.Config) (redis.UniversalClient, error) {
 }
 
 func createStore(rc redis.UniversalClient) ObjectStore {
+	singleUseUseLiveKitRedis(rc)
 	if rc != nil {
 		return NewRedisStore(rc)
 	}
