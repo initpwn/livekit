@@ -22,6 +22,9 @@
 // through a bounded queue to one goroutine and are dropped when it is full: the telemetry path
 // never waits for Redis.
 //
+// The hook also starts the media server health publisher (cortex_media.go), which shares this
+// file's Redis client.
+//
 // Configuration (environment, read once at start):
 //
 //	LIVEKIT_CORTEX_QUALITY_REDIS_URL       redis://[user:pass@]host:port/db. Empty: feature off.
@@ -150,8 +153,9 @@ func newCortexQualitySink(prefixes []string, store cortexQualityStreamStore) *co
 }
 
 // wrapCortexQuality is the hook in NewTelemetryService. It returns analytics unchanged when the
-// feature is off.
+// feature is off. It also starts the media health publisher (cortex_media.go), once.
 func wrapCortexQuality(analytics AnalyticsService) AnalyticsService {
+	startCortexMedia()
 	if cortexQuality == nil || analytics == nil {
 		return analytics
 	}
