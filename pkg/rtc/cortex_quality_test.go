@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/livekit/protocol/livekit"
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
@@ -230,4 +232,94 @@ func TestCortexQualityFromEnv(t *testing.T) {
 	if len(c.prefixes) != 2 || !c.matches("b_1") || c.matches("vc_1") {
 		t.Fatalf("prefixes %v", c.prefixes)
 	}
+}
+
+// keepCortexQualityState puts the feature's globals back as they were when the test ends.
+func keepCortexQualityState(t *testing.T) {
+	t.Helper()
+	cortexQualitySetup.Lock()
+	prev, prevEnv := cortexLiveQuality.Load(), cortexQualityEnvSet
+	cortexLiveQuality.Store(nil)
+	cortexQualityEnvSet = false
+	cortexQualitySetup.Unlock()
+	t.Cleanup(func() {
+		cortexQualitySetup.Lock()
+		cortexLiveQuality.Store(prev)
+		cortexQualityEnvSet = prevEnv
+		cortexQualitySetup.Unlock()
+	})
+}
+
+// No client is ever connected in these tests: go-redis connects on the first command only, and
+// nothing is queued.
+func testRedisClient() redis.UniversalClient {
+	return redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+}
+
+func cortexQualityClient(t *testing.T) redis.UniversalClient {
+	t.Helper()
+	c := cortexLiveQuality.Load()
+	if c == nil {
+		t.Fatal("feature off")
+	}
+	return c.store.(*redisCortexQualityStore).rc
+}
+
+func TestCortexQualityRedisSource(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+	t.Run("env set: env client, LiveKit's ignored", func(t *testing.T) {
+		keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(map[string]string{cortexQualityRedisURLEnv: "redis://127.0.0.1:1/0"}))
+		fromEnv := cortexQualityClient(t)
+		if cortexQualityAdopt(testRedisClient(), env(nil)) || cortexQualityClient(t) != fromEnv {
+			t.Fatal("LiveKit's client replaced the env one")
+		}
+	})
+
+	t.Run("env set but invalid: off, LiveKit's ignored", func(t *testing.T) {
+		keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(map[string]string{cortexQualityRedisURLEnv: "http://nope"}))
+		if cortexQualityAdopt(testRedisClient(), env(nil)) || cortexLiveQuality.Load() != nil {
+			t.Fatal("on with an invalid env URL")
+		}
+	})
+
+	t.Run("env unset: LiveKit's client", func(t *testing.T) {
+		keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(nil))
+		rc := testRedisClient()
+		if !cortexQualityAdopt(rc, env(map[string]string{cortexQualityPrefixesEnv: "x_"})) || cortexQualityClient(t) != rc {
+			t.Fatal("LiveKit's client not used")
+		}
+		if c := cortexLiveQuality.Load(); !c.matches("x_1") || c.matches("vc_1") {
+			t.Fatalf("prefixes %v", c.prefixes)
+		}
+		if cortexQualityAdopt(testRedisClient(), env(nil)) || cortexQualityClient(t) != rc {
+			t.Fatal("a second client replaced the first")
+		}
+	})
+
+	t.Run("neither: off", func(t *testing.T) {
+		keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(nil))
+		if cortexQualityAdopt(nil, env(nil)) || cortexLiveQuality.Load() != nil {
+			t.Fatal("on without any Redis")
+		}
+		cortexQualityTick(nil, nil, nil) // off: no-op
+		cortexQualityRoomClosed(nil)
+	})
+
+	t.Run("client arrives late: off, then on", func(t *testing.T) {
+		keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(nil))
+		cortexQualityAdopt(nil, env(nil)) // LiveKit had none at first
+		if cortexLiveQuality.Load() != nil {
+			t.Fatal("on before a client")
+		}
+		rc := testRedisClient()
+		if !cortexQualityAdopt(rc, env(nil)) || cortexQualityClient(t) != rc {
+			t.Fatal("not on after the client arrived")
+		}
+	})
 }

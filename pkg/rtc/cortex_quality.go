@@ -8,6 +8,9 @@
 //	pkg/rtc/room.go  Room.Close, before r.protoProxy.Stop():
 //	                 cortexQualityRoomClosed(r)
 //
+// and pkg/service/cortex_quality_redis.go (hooked into createStore) hands over LiveKit's own Redis
+// client through CortexUseLiveKitRedis.
+//
 // Every connection quality round (connectionquality.UpdateInterval, 5 s) the ratings of a room's
 // ACTIVE participants are written to the hash "cortex:vc:cq:<room name>": field = participant
 // identity, value = {"quality":"excellent|good|poor|lost","score":4.3,"at":"<RFC 3339>"}. The
@@ -19,8 +22,15 @@
 // Configuration (environment, read once at start):
 //
 //	LIVEKIT_CORTEX_QUALITY_REDIS_URL       redis://[user:pass@]host:port/db (the Redis Cortex reads).
-//	                                       Empty: feature off.
+//	                                       Empty: LiveKit's own Redis client (the redis: section of
+//	                                       its config, which must then be the Redis Cortex reads);
+//	                                       without that either, feature off. Set but unparsable:
+//	                                       logged, feature off.
 //	LIVEKIT_CORTEX_QUALITY_ROOM_PREFIXES   comma separated, default "vc_".
+//
+// The env URL is read in init; LiveKit's client arrives later (InitializeServer builds it before
+// the rooms and the telemetry service), and the feature turns on whenever it does. LiveKit's
+// client is never closed here.
 package rtc
 
 import (
@@ -31,6 +41,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -88,22 +99,56 @@ type cortexQualityLive struct {
 	lastDrop  time.Time
 }
 
-// cortexLiveQuality is nil when the feature is off.
-var cortexLiveQuality *cortexQualityLive
+var (
+	// cortexLiveQuality is nil while the feature is off.
+	cortexLiveQuality   atomic.Pointer[cortexQualityLive]
+	cortexQualitySetup  sync.Mutex
+	cortexQualityEnvSet bool // the env URL is set: LiveKit's client is not used
+)
 
 func init() {
-	c, err := cortexQualityLiveFromEnv(os.Getenv)
+	cortexQualityStartFromEnv(os.Getenv)
+}
+
+func cortexQualityStartFromEnv(getenv func(string) string) {
+	cortexQualitySetup.Lock()
+	defer cortexQualitySetup.Unlock()
+	cortexQualityEnvSet = strings.TrimSpace(getenv(cortexQualityRedisURLEnv)) != ""
+	c, err := cortexQualityLiveFromEnv(getenv)
 	if err != nil {
 		// Quality is observability only: run without it rather than refuse to start.
 		logger.Errorw("cortex connection quality disabled", err)
 		return
 	}
-	if c == nil {
-		return
+	if c != nil {
+		cortexQualityStart(c, "env")
 	}
-	cortexLiveQuality = c
+}
+
+// CortexUseLiveKitRedis hands over LiveKit's own Redis client (nil: LiveKit has none). It turns
+// the feature on unless the env URL is set or it is on already.
+func CortexUseLiveKitRedis(rc redis.UniversalClient) {
+	cortexQualityAdopt(rc, os.Getenv)
+}
+
+func cortexQualityAdopt(rc redis.UniversalClient, getenv func(string) string) bool {
+	if rc == nil {
+		return false
+	}
+	cortexQualitySetup.Lock()
+	defer cortexQualitySetup.Unlock()
+	if cortexQualityEnvSet || cortexLiveQuality.Load() != nil {
+		return false
+	}
+	cortexQualityStart(newCortexQualityLive(cortexQualityPrefixes(getenv(cortexQualityPrefixesEnv)), &redisCortexQualityStore{rc: rc}), "livekit config")
+	return true
+}
+
+// cortexQualityStart turns the feature on (cortexQualitySetup held).
+func cortexQualityStart(c *cortexQualityLive, source string) {
+	cortexLiveQuality.Store(c)
 	go c.writer()
-	logger.Infow("cortex live connection quality enabled", "roomPrefixes", c.prefixes)
+	logger.Infow("cortex live connection quality enabled", "redis", source, "roomPrefixes", c.prefixes)
 }
 
 func cortexQualityLiveFromEnv(getenv func(string) string) (*cortexQualityLive, error) {
@@ -144,7 +189,7 @@ func newCortexQualityLive(prefixes []string, store cortexQualityStore) *cortexQu
 // cortexQualityTick is the hook in Room.connectionQualityWorker, called after nowConnectionInfos
 // (ACTIVE participants only) is filled. It never blocks.
 func cortexQualityTick(r *Room, participants []types.LocalParticipant, infos map[livekit.ParticipantID]*livekit.ConnectionQualityInfo) {
-	c := cortexLiveQuality
+	c := cortexLiveQuality.Load()
 	if c == nil || r == nil || r.IsClosed() {
 		return
 	}
@@ -157,7 +202,7 @@ func cortexQualityTick(r *Room, participants []types.LocalParticipant, infos map
 
 // cortexQualityRoomClosed is the hook in Room.Close: the room's hash is deleted.
 func cortexQualityRoomClosed(r *Room) {
-	c := cortexLiveQuality
+	c := cortexLiveQuality.Load()
 	if c == nil || r == nil {
 		return
 	}

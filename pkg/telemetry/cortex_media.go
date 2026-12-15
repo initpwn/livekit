@@ -37,8 +37,10 @@
 //
 // The node id is the node_id const label every livekit_* family carries.
 //
-// Configuration (environment, read once at start): on whenever connection quality is on
-// (LIVEKIT_CORTEX_QUALITY_REDIS_URL, the same Redis client), unless LIVEKIT_CORTEX_MEDIA_HEALTH=off.
+// Configuration (environment, read once at start): on whenever connection quality is on (the same
+// Redis client: LIVEKIT_CORTEX_QUALITY_REDIS_URL, or else LiveKit's own), unless
+// LIVEKIT_CORTEX_MEDIA_HEALTH=off. It starts once both the hook has run and there is a sink,
+// whichever comes last.
 package telemetry
 
 import (
@@ -131,19 +133,34 @@ type cortexMediaPublisher struct {
 	lastFailed time.Time
 }
 
-var cortexMediaOnce sync.Once
+var (
+	cortexMediaMu      sync.Mutex
+	cortexMediaHooked  bool // wrapCortexQuality (the hook in NewTelemetryService) has run
+	cortexMediaStarted bool
+	// cortexMediaRun runs the publisher; tests replace it.
+	cortexMediaRun = func(p *cortexMediaPublisher) { go p.run() }
+)
 
-// startCortexMedia starts the publisher once, when connection quality is on and media health is
-// not turned off. Called by wrapCortexQuality (the hook in NewTelemetryService).
-func startCortexMedia() {
-	cortexMediaOnce.Do(func() {
-		p := cortexMediaFromEnv(os.Getenv, cortexQuality)
-		if p == nil {
-			return
-		}
-		go p.run()
-		logger.Infow("cortex media health enabled", "key", cortexMediaKeyPrefix+"<node_id>", "channel", cortexMediaChannel)
-	})
+// startCortexMedia starts the publisher once, when the hook has run (fromHook: this is the hook),
+// connection quality is on and media health is not turned off. Called by wrapCortexQuality and
+// by CortexUseLiveKitRedis, whichever comes last starts it.
+func startCortexMedia(fromHook bool) {
+	cortexMediaMu.Lock()
+	defer cortexMediaMu.Unlock()
+	if fromHook {
+		cortexMediaHooked = true
+	}
+	q := cortexQuality.Load()
+	if !cortexMediaHooked || cortexMediaStarted || q == nil {
+		return
+	}
+	cortexMediaStarted = true
+	p := cortexMediaFromEnv(os.Getenv, q)
+	if p == nil {
+		return
+	}
+	cortexMediaRun(p)
+	logger.Infow("cortex media health enabled", "key", cortexMediaKeyPrefix+"<node_id>", "channel", cortexMediaChannel)
 }
 
 // cortexMediaFromEnv returns nil when the feature is off: no connection quality sink (no Redis

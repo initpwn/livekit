@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/livekit/protocol/livekit"
@@ -144,18 +145,7 @@ func TestCortexQualityDropsWhenTheQueueIsFull(t *testing.T) {
 	}
 }
 
-func TestCortexQualityWrapIsOffWithoutConfig(t *testing.T) {
-	prev := cortexQuality
-	cortexQuality = nil
-	t.Cleanup(func() { cortexQuality = prev })
-	inner := &recordingAnalytics{}
-	if got := wrapCortexQuality(inner); got != AnalyticsService(inner) {
-		t.Fatalf("wrapped without config: %T", got)
-	}
-	cortexQuality = newCortexQualitySink([]string{"vc_"}, nil)
-	if _, ok := wrapCortexQuality(inner).(*cortexQualityAnalytics); !ok {
-		t.Fatal("not wrapped with config")
-	}
+func TestCortexQualitySinkFromEnv(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	if s, err := cortexQualitySinkFromEnv(env(nil)); s != nil || err != nil {
 		t.Fatalf("unset: %v %v", s, err)
@@ -167,4 +157,125 @@ func TestCortexQualityWrapIsOffWithoutConfig(t *testing.T) {
 	if err != nil || len(s.prefixes) != 1 || !s.matches("x_1") || s.matches("vc_1") {
 		t.Fatalf("prefixes %v %v", s, err)
 	}
+}
+
+// cortexQualityState resets the feature's globals for one test (and puts them back after it).
+// Writers and the media publisher are not started: nothing talks to Redis.
+type cortexQualityState struct {
+	mediaRuns int
+}
+
+func keepCortexQualityState(t *testing.T) *cortexQualityState {
+	t.Helper()
+	st := &cortexQualityState{}
+	cortexQualitySetup.Lock()
+	cortexMediaMu.Lock()
+	prevSink, prevEnv := cortexQuality.Load(), cortexQualityEnvSet
+	prevHooked, prevStarted, prevRun, prevWriter := cortexMediaHooked, cortexMediaStarted, cortexMediaRun, cortexQualityRunWriter
+	cortexQuality.Store(nil)
+	cortexQualityEnvSet, cortexMediaHooked, cortexMediaStarted = false, false, false
+	cortexMediaRun = func(*cortexMediaPublisher) { st.mediaRuns++ }
+	cortexQualityRunWriter = func(*cortexQualitySink) {}
+	cortexMediaMu.Unlock()
+	cortexQualitySetup.Unlock()
+	t.Cleanup(func() {
+		cortexQualitySetup.Lock()
+		cortexMediaMu.Lock()
+		cortexQuality.Store(prevSink)
+		cortexQualityEnvSet = prevEnv
+		cortexMediaHooked, cortexMediaStarted, cortexMediaRun, cortexQualityRunWriter = prevHooked, prevStarted, prevRun, prevWriter
+		cortexMediaMu.Unlock()
+		cortexQualitySetup.Unlock()
+	})
+	return st
+}
+
+// No client is ever connected in these tests: go-redis connects on the first command only.
+func testRedisClient() redis.UniversalClient {
+	return redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+}
+
+func cortexQualityClient(t *testing.T) redis.UniversalClient {
+	t.Helper()
+	s := cortexQuality.Load()
+	if s == nil {
+		t.Fatal("feature off")
+	}
+	return s.store.(*redisCortexQualityStream).rc
+}
+
+func TestCortexQualityRedisSource(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	ctx := context.Background()
+	oneStat := []*livekit.AnalyticsStat{stat("vc_m1", "PA_a", "TR_1", livekit.StreamType_UPSTREAM)}
+
+	t.Run("env set: env client, LiveKit's ignored", func(t *testing.T) {
+		st := keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(map[string]string{cortexQualityRedisURLEnv: "redis://127.0.0.1:1/0"}))
+		fromEnv := cortexQualityClient(t)
+		wrapCortexQuality(&recordingAnalytics{})
+		CortexUseLiveKitRedis(testRedisClient())
+		if cortexQualityClient(t) != fromEnv || st.mediaRuns != 1 {
+			t.Fatalf("LiveKit's client replaced the env one, or media started %d times", st.mediaRuns)
+		}
+	})
+
+	t.Run("env unset: LiveKit's client", func(t *testing.T) {
+		st := keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(nil))
+		rc := testRedisClient()
+		CortexUseLiveKitRedis(rc)
+		if cortexQualityClient(t) != rc || st.mediaRuns != 0 {
+			t.Fatalf("client not used, or media started (%d) before the hook", st.mediaRuns)
+		}
+		wrapCortexQuality(&recordingAnalytics{})
+		CortexUseLiveKitRedis(testRedisClient())
+		if cortexQualityClient(t) != rc || st.mediaRuns != 1 {
+			t.Fatalf("second client used, or media started %d times", st.mediaRuns)
+		}
+	})
+
+	t.Run("neither: off, calls pass through", func(t *testing.T) {
+		st := keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(nil))
+		CortexUseLiveKitRedis(nil)
+		inner := &recordingAnalytics{}
+		a := wrapCortexQuality(inner)
+		a.SendStats(ctx, oneStat)
+		a.SendEvent(ctx, participantEvent(livekit.AnalyticsEventType_PARTICIPANT_JOINED, "vc_m1", "PA_a", "u:alice"))
+		if cortexQuality.Load() != nil || inner.stats != 1 || inner.events != 1 || st.mediaRuns != 0 {
+			t.Fatalf("off: sink %v inner %+v media %d", cortexQuality.Load(), inner, st.mediaRuns)
+		}
+		if wrapCortexQuality(nil) != nil {
+			t.Fatal("nil analytics must stay nil")
+		}
+	})
+
+	t.Run("client arrives late: off, then on", func(t *testing.T) {
+		st := keepCortexQualityState(t)
+		cortexQualityStartFromEnv(env(nil))
+		inner := &recordingAnalytics{}
+		a := wrapCortexQuality(inner) // the hook runs before any client
+		a.SendStats(ctx, oneStat)
+		if inner.stats != 1 || st.mediaRuns != 0 {
+			t.Fatalf("before: inner %+v media %d", inner, st.mediaRuns)
+		}
+		CortexUseLiveKitRedis(testRedisClient())
+		s := cortexQuality.Load()
+		if s == nil || st.mediaRuns != 1 {
+			t.Fatalf("after: sink %v media %d", s, st.mediaRuns)
+		}
+		a.SendStats(ctx, oneStat)
+		select {
+		case b := <-s.queue:
+			if len(b) != 1 || b[0].track != "TR_1" {
+				t.Fatalf("batch %+v", b)
+			}
+		default:
+			t.Fatal("stats after the client arrived were not queued")
+		}
+		if inner.stats != 2 {
+			t.Fatalf("inner %+v", inner)
+		}
+	})
 }

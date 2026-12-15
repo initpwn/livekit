@@ -27,8 +27,15 @@
 //
 // Configuration (environment, read once at start):
 //
-//	LIVEKIT_CORTEX_QUALITY_REDIS_URL       redis://[user:pass@]host:port/db. Empty: feature off.
+//	LIVEKIT_CORTEX_QUALITY_REDIS_URL       redis://[user:pass@]host:port/db. Empty: LiveKit's own
+//	                                       Redis client (the redis: section of its config), handed
+//	                                       over by CortexUseLiveKitRedis (pkg/service, createStore);
+//	                                       without that either, feature off. Set but unparsable:
+//	                                       logged, feature off.
 //	LIVEKIT_CORTEX_QUALITY_ROOM_PREFIXES   comma separated, default "vc_".
+//
+// The wrapper is installed even while the feature is off and reads the sink on every call, so the
+// feature turns on whenever LiveKit's client arrives. LiveKit's client is never closed here.
 package telemetry
 
 import (
@@ -39,6 +46,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -99,22 +107,61 @@ type cortexQualitySink struct {
 	lastDrop  time.Time
 }
 
-// cortexQuality is nil when the feature is off.
-var cortexQuality *cortexQualitySink
+var (
+	// cortexQuality is nil while the feature is off.
+	cortexQuality       atomic.Pointer[cortexQualitySink]
+	cortexQualitySetup  sync.Mutex
+	cortexQualityEnvSet bool // the env URL is set: LiveKit's client is not used
+)
 
 func init() {
-	s, err := cortexQualitySinkFromEnv(os.Getenv)
+	cortexQualityStartFromEnv(os.Getenv)
+}
+
+func cortexQualityStartFromEnv(getenv func(string) string) {
+	cortexQualitySetup.Lock()
+	defer cortexQualitySetup.Unlock()
+	cortexQualityEnvSet = strings.TrimSpace(getenv(cortexQualityRedisURLEnv)) != ""
+	s, err := cortexQualitySinkFromEnv(getenv)
 	if err != nil {
 		// Quality is observability only: run without it rather than refuse to start.
 		logger.Errorw("cortex connection quality history disabled", err)
 		return
 	}
-	if s == nil {
-		return
+	if s != nil {
+		cortexQualityStart(s, "env")
 	}
-	cortexQuality = s
-	go s.writer()
-	logger.Infow("cortex connection quality history enabled", "roomPrefixes", s.prefixes, "stream", cortexQualityStream)
+}
+
+// CortexUseLiveKitRedis hands over LiveKit's own Redis client (nil: LiveKit has none). It turns
+// the history stream (and media health) on unless the env URL is set or it is on already.
+func CortexUseLiveKitRedis(rc redis.UniversalClient) {
+	if cortexQualityAdopt(rc, os.Getenv) {
+		startCortexMedia(false)
+	}
+}
+
+func cortexQualityAdopt(rc redis.UniversalClient, getenv func(string) string) bool {
+	if rc == nil {
+		return false
+	}
+	cortexQualitySetup.Lock()
+	defer cortexQualitySetup.Unlock()
+	if cortexQualityEnvSet || cortexQuality.Load() != nil {
+		return false
+	}
+	cortexQualityStart(newCortexQualitySink(cortexQualityPrefixes(getenv(cortexQualityPrefixesEnv)), &redisCortexQualityStream{rc: rc}), "livekit config")
+	return true
+}
+
+// cortexQualityRunWriter runs a sink's writer; tests replace it.
+var cortexQualityRunWriter = func(s *cortexQualitySink) { go s.writer() }
+
+// cortexQualityStart turns the feature on (cortexQualitySetup held).
+func cortexQualityStart(s *cortexQualitySink, source string) {
+	cortexQuality.Store(s)
+	cortexQualityRunWriter(s)
+	logger.Infow("cortex connection quality history enabled", "redis", source, "roomPrefixes", s.prefixes, "stream", cortexQualityStream)
 }
 
 func cortexQualitySinkFromEnv(getenv func(string) string) (*cortexQualitySink, error) {
@@ -152,29 +199,42 @@ func newCortexQualitySink(prefixes []string, store cortexQualityStreamStore) *co
 	}
 }
 
-// wrapCortexQuality is the hook in NewTelemetryService. It returns analytics unchanged when the
-// feature is off. It also starts the media health publisher (cortex_media.go), once.
+// wrapCortexQuality is the hook in NewTelemetryService. It wraps analytics even while the
+// feature is off (a nil sink passes every call straight on), so that LiveKit's Redis client may
+// still turn it on later. It also starts the media health publisher (cortex_media.go), once,
+// when there is a sink.
 func wrapCortexQuality(analytics AnalyticsService) AnalyticsService {
-	startCortexMedia()
-	if cortexQuality == nil || analytics == nil {
+	startCortexMedia(true)
+	if analytics == nil {
 		return analytics
 	}
-	return &cortexQualityAnalytics{AnalyticsService: analytics, sink: cortexQuality}
+	return &cortexQualityAnalytics{AnalyticsService: analytics}
 }
 
 // cortexQualityAnalytics is the wrapped AnalyticsService: the inner one still gets every call.
 type cortexQualityAnalytics struct {
 	AnalyticsService
-	sink *cortexQualitySink
+	sink *cortexQualitySink // nil: the current cortexQuality (tests set it)
+}
+
+func (a *cortexQualityAnalytics) current() *cortexQualitySink {
+	if a.sink != nil {
+		return a.sink
+	}
+	return cortexQuality.Load()
 }
 
 func (a *cortexQualityAnalytics) SendStats(ctx context.Context, stats []*livekit.AnalyticsStat) {
-	a.sink.stats(stats)
+	if s := a.current(); s != nil {
+		s.stats(stats)
+	}
 	a.AnalyticsService.SendStats(ctx, stats)
 }
 
 func (a *cortexQualityAnalytics) SendEvent(ctx context.Context, event *livekit.AnalyticsEvent) {
-	a.sink.event(event)
+	if s := a.current(); s != nil {
+		s.event(event)
+	}
 	a.AnalyticsService.SendEvent(ctx, event)
 }
 
